@@ -104,7 +104,8 @@ class UESVGLoadModel:
         if not getattr(comfy.sd.load_text_encoder_state_dicts, "_unlimited_svg", False):
             raise RuntimeError("ComfyUI-UnlimitedSVG is not loaded, so its checkpoint can't be read.")
         return (comfy.sd.load_text_encoder_state_dicts(
-            [sd], embedding_directory=folder_paths.get_folder_paths("embeddings")),)
+            [sd], embedding_directory=folder_paths.get_folder_paths("embeddings"),
+            disable_dynamic=True),)  # 6.3 GB: held on the GPU whole, since every token runs every layer
 
 
 class UESVGWriteFile:
