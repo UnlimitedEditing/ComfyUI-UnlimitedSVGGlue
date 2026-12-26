@@ -1,4 +1,5 @@
 """Graydient glue for Unlimited-SVG: image input by URL / saved name, and SVG text out as a file."""
+import gzip
 import io
 import os
 import urllib.request
@@ -19,6 +20,7 @@ class UESVGLoadImage:
             "init_image_filename": ("STRING", {"default": ""}),
             "width": size,
             "height": size,
+            "image1": ("STRING", {"default": ""}),
         }}
 
     RETURN_TYPES = ("IMAGE", "INT")
@@ -26,9 +28,13 @@ class UESVGLoadImage:
     FUNCTION = "load"
     CATEGORY = "unlimited_svg_glue"
 
-    def load(self, init_image_url, init_image_filename, width, height):
+    def load(self, init_image_url, init_image_filename, width, height, image1=""):
+        # image1 arrives as a file name in the input folder (or a URL), and is the one a caller chose on purpose
+        first = (image1 or "").strip()
         url = (init_image_url or "").strip()
         name = (init_image_filename or "").strip()
+        if first:
+            url, name = (first, "") if first.startswith(("http://", "https://")) else ("", first)
         if url:
             # Never log or re-raise with the URL: Telegram image URLs carry a bot token.
             try:
@@ -63,20 +69,65 @@ class UESVGLoadImage:
         return (torch.from_numpy(arr.copy()).unsqueeze(0), out_h - out_h % 2)
 
 
-class UESVGWriteFile:
-    """Writes the SVG text to a .svg file and returns its path, for Meshsmuggler's M3DS packer."""
+class UESVGLoadModel:
+    """Loads Baidu's own checkpoint (sharded experts, no tokenizer inside) for Nynxz/ComfyUI-UnlimitedSVG.
+
+    That pack's stock-CLIPLoader route needs a converted file with the tokenizer embedded. Its loader stacks the
+    experts itself, so adding the tokenizer bytes in memory is all the official file needs.
+    """
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"text": ("STRING", {"forceInput": True})}}
+        return {"required": {
+            "weights": ("STRING", {"default": "unlimited_svg/model.safetensors"}),
+            "tokenizer": ("STRING", {"default": "unlimited_svg/tokenizer.json"}),
+        }}
+
+    RETURN_TYPES = ("CLIP",)
+    RETURN_NAMES = ("model",)
+    FUNCTION = "load"
+    CATEGORY = "unlimited_svg_glue"
+
+    def load(self, weights, tokenizer):
+        import comfy.sd
+        import comfy.utils
+        import folder_paths
+        root = os.path.join(folder_paths.models_dir, "text_encoders")
+        paths = [os.path.join(root, *p.split("/")) for p in (weights, tokenizer)]
+        for p in paths:
+            if not os.path.isfile(p):
+                raise RuntimeError(f"Unlimited-SVG file missing: {os.path.basename(p)}")
+        sd = comfy.utils.load_torch_file(paths[0], safe_load=True)
+        with open(paths[1], "rb") as f:
+            sd["unlimited_svg_tokenizer_json"] = torch.frombuffer(bytearray(gzip.compress(f.read())), dtype=torch.uint8)
+        # The pack replaces this function with one that recognises its checkpoint.
+        if not getattr(comfy.sd.load_text_encoder_state_dicts, "_unlimited_svg", False):
+            raise RuntimeError("ComfyUI-UnlimitedSVG is not loaded, so its checkpoint can't be read.")
+        return (comfy.sd.load_text_encoder_state_dicts(
+            [sd], embedding_directory=folder_paths.get_folder_paths("embeddings")),)
+
+
+class UESVGWriteFile:
+    """Writes the SVG text to a .svg file and returns its path, for Meshsmuggler's M3DS packer.
+
+    With raw_text (the model's untouched output) connected, a drawing that ran out of tokens gets a trailing
+    `<!-- ue:cut-off -->` comment, so an app can say so: the closed SVG alone looks complete.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"text": ("STRING", {"forceInput": True})},
+                "optional": {"raw_text": ("STRING", {"forceInput": True})}}
 
     RETURN_TYPES = ("STRING",)
     RETURN_NAMES = ("file_path",)
     FUNCTION = "write"
     CATEGORY = "unlimited_svg_glue"
 
-    def write(self, text):
+    def write(self, text, raw_text=None):
         import folder_paths
+        if raw_text and "</svg>" not in raw_text:
+            text = text.rstrip() + "\n<!-- ue:cut-off -->\n"
         folder = os.path.join(folder_paths.get_temp_directory(), "uesvg")
         os.makedirs(folder, exist_ok=True)
         path = os.path.join(folder, "unlimited.svg")
@@ -85,5 +136,7 @@ class UESVGWriteFile:
         return (path,)
 
 
-NODE_CLASS_MAPPINGS = {"UESVGLoadImage": UESVGLoadImage, "UESVGWriteFile": UESVGWriteFile}
-NODE_DISPLAY_NAME_MAPPINGS = {"UESVGLoadImage": "UE SVG Load Image", "UESVGWriteFile": "UE SVG Write File"}
+NODE_CLASS_MAPPINGS = {"UESVGLoadImage": UESVGLoadImage, "UESVGLoadModel": UESVGLoadModel,
+                       "UESVGWriteFile": UESVGWriteFile}
+NODE_DISPLAY_NAME_MAPPINGS = {"UESVGLoadImage": "UE SVG Load Image", "UESVGLoadModel": "UE SVG Load Model",
+                              "UESVGWriteFile": "UE SVG Write File"}
